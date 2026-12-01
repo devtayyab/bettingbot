@@ -3,6 +3,13 @@ import { AccountModal } from '../components/AccountModal';
 
 const API = '/api';
 
+function formatDateTime(iso: string | null | undefined) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 interface Account {
   id: number;
   name: string;
@@ -512,7 +519,11 @@ export const Accounts: React.FC = () => {
                                   </span>
                                 ) : (
                                   <span style={{ color: 'var(--text-muted)', fontSize: '0.78rem' }}>
-                                    {isPending ? 'In-Play' : '—'}
+                                    {!isPending
+                                      ? '—'
+                                      : b.event_start_time && new Date(b.event_start_time).getTime() > Date.now()
+                                        ? 'Not started'
+                                        : 'Awaiting result'}
                                   </span>
                                 )}
                               </td>
@@ -540,11 +551,11 @@ export const Accounts: React.FC = () => {
                                 {b.profit_share > 0 ? `+€${b.profit_share.toFixed(2)}` : b.profit_share < 0 ? `-€${Math.abs(b.profit_share).toFixed(2)}` : '€0.00'}
                               </td>
                               <td>
-                                <div style={{ fontSize: '0.78rem', color: 'var(--text-primary)' }}>
-                                  {b.placed_at ? new Date(b.placed_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}
+                                <div style={{ fontSize: '0.78rem', color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                                  Kickoff: {formatDateTime(b.event_start_time)}
                                 </div>
-                                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
-                                  {b.identified_at ? new Date(b.identified_at).toLocaleDateString() : ''}
+                                <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                                  Placed: {formatDateTime(b.placed_at ?? b.identified_at)}
                                 </div>
                               </td>
                             </tr>

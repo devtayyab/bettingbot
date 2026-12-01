@@ -52,6 +52,14 @@ def build_sources() -> tuple[OddsSource, OddsSource, list[OddsSource], OddsSourc
             name=s.placement_bookmaker,
         )
 
+        if provider_name == "propline":
+            # PropLine gives Betfair back prices only (no lay, no matched volume), so
+            # the exchange quality gates cannot vouch for it. Pinnacle's no-vig price
+            # is the fair price here, as on GoldEdge; Betfair is the optional
+            # confirmation. Live scans use the same reference.
+            log.info("reference_source", reference="pinnacle", confirmation="betfair")
+            return pin, bf, [tgt], pin
+
         stream: OddsSource
         try:
             from .sources.betfair_stream import BetfairStreamSource

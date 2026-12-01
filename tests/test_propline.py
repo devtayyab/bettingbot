@@ -267,3 +267,27 @@ def test_propline_scores_normalization_and_settlement(monkeypatch):
     oa._ACTIVE_SPORTS_CACHE = None
     monkeypatch.undo()
     reset_settings_cache()
+
+
+def test_propline_uses_pinnacle_as_reference_and_betfair_as_confirmation(monkeypatch):
+    from valuebet.pipeline import build_sources
+
+    monkeypatch.setenv("PROPLINE_API_KEY", "pl_key_123")
+    monkeypatch.setenv("ODDS_PROVIDER", "propline")
+    reset_settings_cache()
+    reference, confirmation, targets, stream = build_sources()
+    assert reference.name == "pinnacle"
+    assert confirmation.name == "betfair"
+    assert stream is reference
+    assert len(targets) == 1
+
+    # The Odds API still supplies Betfair lay prices, so Betfair stays the reference there.
+    monkeypatch.setenv("ODDS_PROVIDER", "the_odds_api")
+    monkeypatch.setenv("THE_ODDS_API_KEY", "oa_test_key")
+    reset_settings_cache()
+    reference, confirmation, _targets, _stream = build_sources()
+    assert reference.name == "betfair"
+    assert confirmation.name == "pinnacle"
+
+    monkeypatch.undo()
+    reset_settings_cache()
