@@ -50,6 +50,41 @@ const COLUMN_LABELS: Record<string, string> = {
   variables_complete: 'All Variables Available',
 };
 
+// Short headers for the on-screen table; the column picker and exports keep the full names.
+const SHORT_LABELS: Record<string, string> = {
+  event_name: 'Match',
+  selection: 'Selection',
+  target_odds: 'Odds',
+  stake: 'Stake',
+  allocated_stake: 'Player Stake',
+  edge: 'Edge',
+  outcome: 'Result',
+  final_score: 'Score',
+  profit: 'P/L',
+  player_profit: 'Player P/L',
+};
+
+// Shown by default. Every other column stays available through the column picker and in exports.
+const DEFAULT_COLS = ['event_name', 'selection', 'target_odds', 'stake', 'edge', 'outcome', 'final_score', 'profit'];
+const CLIENT_DEFAULT_COLS = ['event_name', 'selection', 'target_odds', 'allocated_stake', 'edge', 'outcome', 'final_score', 'player_profit'];
+
+const ODDS_COLS = new Set(['target_odds', 'placed_odds', 'betfair_odds', 'pinnacle_odds']);
+const MONEY_COLS = new Set(['recommended_stake', 'requested_stake', 'stake', 'allocated_stake', 'max_bet']);
+const PROFIT_COLS = new Set(['profit', 'player_profit']);
+const PERCENT_COLS = new Set(['edge', 'actual_edge', 'clv', 'fair_prob', 'confirm_prob']);
+const DATE_COLS = new Set(['event_start_time', 'detected_at', 'placed_at', 'settled_at']);
+const NUMERIC_COLS = new Set([...ODDS_COLS, ...MONEY_COLS, ...PROFIT_COLS, ...PERCENT_COLS, 'final_score']);
+
+const PAGE_SIZE = 25;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** '2026-12-01 19:30:00' -> '01 Dec 2026, 19:30' (no timezone shift: shown as the API sent it). */
+function formatShortDate(val: unknown): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(String(val ?? ''));
+  if (!m) return val == null || val === '' ? '—' : String(val);
+  return `${m[3]} ${MONTHS[Number(m[2]) - 1] ?? m[2]} ${m[1]}, ${m[4]}:${m[5]}`;
+}
+
 interface ReportRow {
   [key: string]: string | number | boolean | null | undefined;
 }
@@ -85,6 +120,10 @@ export const Reports: React.FC = () => {
   const [exporting, setExporting] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  // null = the default column set; otherwise the columns the user picked.
+  const [customCols, setCustomCols] = useState<string[] | null>(null);
+  const [colsOpen, setColsOpen] = useState(false);
+  const [page, setPage] = useState(0);
 
   useEffect(() => {
     fetch(`${API}/accounts`)
@@ -115,6 +154,7 @@ export const Reports: React.FC = () => {
       });
       if (res.ok) {
         setReportData(await res.json());
+        setPage(0);
       }
     } finally {
       setLoading(false);
@@ -173,6 +213,89 @@ export const Reports: React.FC = () => {
   const selectedAccountObj = accounts.find((a) => String(a.id) === selectedAccountId);
   const columns = reportData.length > 0 ? Object.keys(reportData[0]) : [];
 
+  const defaultCols = selectedAccountObj ? CLIENT_DEFAULT_COLS : DEFAULT_COLS;
+  const activeCols = customCols ?? defaultCols;
+  // Default columns keep their designed order; extra picked columns follow in data order.
+  const visibleColumns = [
+    ...defaultCols.filter((c) => activeCols.includes(c) && columns.includes(c)),
+    ...columns.filter((c) => activeCols.includes(c) && !defaultCols.includes(c)),
+  ];
+
+  const toggleColumn = (col: string) => {
+    setCustomCols(activeCols.includes(col) ? activeCols.filter((c) => c !== col) : [...activeCols, col]);
+  };
+
+  const totalPages = Math.max(1, Math.ceil(reportData.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pageRows = reportData.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const renderCell = (col: string, row: ReportRow): React.ReactNode => {
+    const val = row[col];
+    const empty = val == null || val === '' || val === '—';
+
+    if (col === 'event_name') {
+      const meta = [
+        row.sport ? String(row.sport).replace(/_/g, ' ') : null,
+        row.event_start_time ? formatShortDate(row.event_start_time) : null,
+      ].filter(Boolean).join(' · ');
+      return (
+        <>
+          <div className="rp-main" title={empty ? undefined : String(val)}>{empty ? '—' : String(val)}</div>
+          <div className="rp-sub">
+            {meta}
+            {row.is_live === 'Live' && <span className="rp-live">Live</span>}
+          </div>
+        </>
+      );
+    }
+
+    if (col === 'selection') {
+      return (
+        <>
+          <div className="rp-main">{empty ? '—' : String(val)}</div>
+          {row.bet_type ? <div className="rp-sub">{String(row.bet_type)}</div> : null}
+        </>
+      );
+    }
+
+    if (col === 'outcome') {
+      const text = empty ? 'no bet' : String(val);
+      const kind = text === 'won' || text === 'lost' || text === 'pending' ? text : 'none';
+      return <span className={`rp-status rp-status--${kind}`}>{text}</span>;
+    }
+
+    if (empty) return <span className="rp-muted">—</span>;
+
+    if (ODDS_COLS.has(col)) return formatEuropeanOdds(val);
+    if (MONEY_COLS.has(col)) return isNaN(Number(val)) ? String(val) : formatEuropeanCurrency(val);
+    if (DATE_COLS.has(col)) return formatShortDate(val);
+
+    if (PROFIT_COLS.has(col)) {
+      const num = Number(val);
+      if (isNaN(num)) return String(val);
+      return (
+        <span className={num >= 0 ? 'positive' : 'negative'}>
+          {(num >= 0 ? '+' : '-') + formatEuropeanCurrency(Math.abs(num))}
+        </span>
+      );
+    }
+
+    if (col === 'edge' || col === 'actual_edge') {
+      const num = parseFloat(String(val));
+      const cls = isNaN(num) ? '' : num > 5 ? 'edge-high' : num > 2 ? 'edge-medium' : 'edge-low';
+      return <span className={cls}>{String(val).replace('.', ',')}</span>;
+    }
+
+    if (PERCENT_COLS.has(col)) return String(val).replace('.', ',');
+    if (col === 'is_live') return String(val);
+    if (col === 'target_bookmaker' || col === 'sport' || col === 'status') {
+      return <span style={{ textTransform: 'capitalize' }}>{String(val).replace(/_/g, ' ')}</span>;
+    }
+    if (col === 'dry_run') return val ? 'Yes' : 'No';
+
+    return String(val);
+  };
+
   const bets = reportData.filter((r) => r.bet_id != null);
   const totalBets = bets.length;
   const wonBets = bets.filter((r) => r.outcome === 'won').length;
@@ -206,7 +329,7 @@ export const Reports: React.FC = () => {
           </p>
         </div>
         <button className="btn btn-secondary btn-sm" onClick={handleAutoSyncScores} disabled={syncing}>
-          {syncing ? '⏳ Syncing Official Scores…' : '⚡ Auto-Sync Match Results'}
+          {syncing ? 'Syncing scores…' : 'Sync Match Results'}
         </button>
       </div>
 
@@ -214,12 +337,12 @@ export const Reports: React.FC = () => {
         <div className="glass-panel" style={{
           padding: '10px 14px',
           marginBottom: 'var(--space-4)',
-          background: 'rgba(56, 189, 248, 0.12)',
-          border: '1px solid rgba(56, 189, 248, 0.3)',
-          color: '#7dd3fc',
+          background: 'rgba(212, 169, 56, 0.10)',
+          border: '1px solid rgba(212, 169, 56, 0.35)',
+          color: '#f5c451',
           fontSize: '0.85rem',
         }}>
-          ℹ️ {syncNotice}
+          {syncNotice}
         </div>
       )}
 
@@ -229,21 +352,21 @@ export const Reports: React.FC = () => {
 
         <div className="report-filters">
           <div className="form-field" style={{ gridColumn: 'span 2' }}>
-            <label style={{ color: 'var(--brand-accent)', fontWeight: 600 }}>
-              👤 Client / Player (User Account)
+            <label style={{ color: '#e3b948', fontWeight: 600 }}>
+              Client / Player
             </label>
             <select
               value={selectedAccountId}
               onChange={(e) => setSelectedAccountId(e.target.value)}
               style={{
-                borderColor: selectedAccountId ? 'var(--brand-accent)' : undefined,
-                background: selectedAccountId ? 'rgba(99, 102, 241, 0.08)' : undefined,
+                borderColor: selectedAccountId ? '#d4a938' : undefined,
+                background: selectedAccountId ? 'rgba(212, 169, 56, 0.08)' : undefined,
               }}
             >
               <option value="">All Clients (Global Unified View)</option>
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  👤 {acc.name} — ({acc.bookmaker.toUpperCase()} · {(acc.percentage_share * 100).toFixed(0)}% Stake Share)
+                  {acc.name} — ({acc.bookmaker.toUpperCase()} · {(acc.percentage_share * 100).toFixed(0)}% Stake Share)
                 </option>
               ))}
             </select>
@@ -298,27 +421,27 @@ export const Reports: React.FC = () => {
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: 'var(--space-3)', marginTop: 'var(--space-4)', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 'var(--space-3)', marginTop: 'var(--space-5)', flexWrap: 'wrap' }}>
           <button className="btn btn-primary" onClick={generateReport} disabled={loading}>
-            {loading ? <><span className="spinner" style={{ width: '14px', height: '14px' }} /> Generating…</> : '🔍 Generate Report'}
+            {loading ? <><span className="spinner" style={{ width: '14px', height: '14px' }} /> Generating…</> : 'Generate Report'}
           </button>
 
           <button
-            className="btn btn-ghost"
+            className="btn btn-secondary"
             onClick={() => exportFile('csv')}
             disabled={exporting || reportData.length === 0}
             title="Download CSV formatted file"
           >
-            {exporting ? <span className="spinner" style={{ width: '14px', height: '14px' }} /> : '📥 Export CSV'}
+            {exporting ? <span className="spinner" style={{ width: '14px', height: '14px' }} /> : 'Export CSV'}
           </button>
 
           <button
-            className="btn btn-ghost"
+            className="btn btn-secondary"
             onClick={() => exportFile('xlsx')}
             disabled={exporting || reportData.length === 0}
             title="Download formatted Excel spreadsheet"
           >
-            {exporting ? <span className="spinner" style={{ width: '14px', height: '14px' }} /> : '📊 Export Excel (.xlsx)'}
+            {exporting ? <span className="spinner" style={{ width: '14px', height: '14px' }} /> : 'Export Excel'}
           </button>
         </div>
       </div>
@@ -340,10 +463,10 @@ export const Reports: React.FC = () => {
           <div>
             <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Currently viewing report for Client:</span>{' '}
             <strong style={{ color: '#fff', fontSize: '1rem' }}>{selectedAccountObj.name}</strong>{' '}
-            <span className="pill" style={{ background: 'rgba(99, 102, 241, 0.2)', color: '#a5b4fc', fontSize: '0.75rem' }}>
+            <span className="pill" style={{ background: 'rgba(212, 169, 56, 0.16)', color: '#f5c451', border: '1px solid rgba(212, 169, 56, 0.35)', fontSize: '0.75rem' }}>
               Platform: {selectedAccountObj.bookmaker.toUpperCase()}
             </span>{' '}
-            <span className="pill" style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399', fontSize: '0.75rem' }}>
+            <span className="pill" style={{ background: 'rgba(34, 197, 94, 0.16)', color: '#4ade80', border: '1px solid rgba(34, 197, 94, 0.35)', fontSize: '0.75rem' }}>
               Stake Share: {(selectedAccountObj.percentage_share * 100).toFixed(0)}%
             </span>
           </div>
@@ -397,159 +520,89 @@ export const Reports: React.FC = () => {
         </div>
       </div>
 
-      {/* Preview Table */}
+      {/* Bets Table */}
       {reportData.length === 0 && !loading ? (
         <div className="glass-panel empty-state">
           Set filters and click <strong>Generate Report</strong> to preview results
         </div>
       ) : (
-        <div className="glass-panel" style={{ padding: 'var(--space-5)' }}>
-          <div className="section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-            <span>Preview ({reportData.length} rows) — Match Fixture, Actual Bet, Official Score &amp; Auto Outcome</span>
-            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-              Won/Lost updates automatically once official match scores finalize
-            </span>
+        <div className="glass-panel rp-panel">
+          <div className="rp-toolbar">
+            <div>
+              <div className="rp-title">
+                Bets <span className="rp-count">{reportData.length.toLocaleString('en-US')}</span>
+              </div>
+              <div className="rp-hint">Results update automatically once official scores are final</div>
+            </div>
+
+            <div className="rp-cols">
+              <button className="btn btn-secondary btn-sm" onClick={() => setColsOpen((o) => !o)}>
+                Columns ({visibleColumns.length}/{columns.length})
+              </button>
+              {colsOpen && (
+                <div className="rp-cols-panel">
+                  <div className="rp-cols-head">
+                    <span>Show columns</span>
+                    <span>
+                      <button className="rp-link" onClick={() => setCustomCols(null)}>Reset</button>
+                      <button className="rp-link" onClick={() => setColsOpen(false)}>Done</button>
+                    </span>
+                  </div>
+                  <div className="rp-cols-list">
+                    {columns.map((col) => (
+                      <label key={col} className="rp-cols-item">
+                        <input
+                          type="checkbox"
+                          checked={visibleColumns.includes(col)}
+                          onChange={() => toggleColumn(col)}
+                        />
+                        {COLUMN_LABELS[col] ?? col}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
-          <div style={{ overflowX: 'auto' }}>
-            <table className="data-table">
+
+          <div className="rp-table-wrap">
+            <table className="data-table rp-table">
               <thead>
                 <tr>
-                  {columns.map((col) => (
-                    <th key={col} title={col}>
-                      {COLUMN_LABELS[col] ?? col}
+                  {visibleColumns.map((col) => (
+                    <th key={col} className={NUMERIC_COLS.has(col) ? 'rp-num' : undefined}>
+                      {SHORT_LABELS[col] ?? COLUMN_LABELS[col] ?? col}
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {reportData.slice(0, 100).map((row, i) => (
-                  <tr key={i}>
-                    {columns.map((col) => {
-                      const val = row[col];
-                      let display = val == null ? '—' : String(val);
-                      let cls = '';
-
-                      if (col === 'outcome') {
-                        if (display === 'won') {
-                          return (
-                            <td key={col}>
-                              <span className="pill" style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399', fontSize: '0.72rem', fontWeight: 700 }}>
-                                ✓ WON
-                              </span>
-                            </td>
-                          );
-                        }
-                        if (display === 'lost') {
-                          return (
-                            <td key={col}>
-                              <span className="pill" style={{ background: 'rgba(239, 68, 68, 0.2)', color: '#f87171', fontSize: '0.72rem', fontWeight: 700 }}>
-                                ✗ LOST
-                              </span>
-                            </td>
-                          );
-                        }
-                        if (display === 'pending') {
-                          return (
-                            <td key={col}>
-                              <span className="pill" style={{ background: 'rgba(245, 158, 11, 0.14)', color: '#fbbf24', fontSize: '0.7rem' }}>
-                                ⏳ Auto-Pending
-                              </span>
-                            </td>
-                          );
-                        }
-                        return <td key={col} style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>{display}</td>;
-                      }
-
-                      if (col === 'final_score') {
-                        return (
-                          <td key={col} style={{ fontFamily: 'monospace', fontWeight: 700, color: display !== '—' ? '#fff' : 'var(--text-muted)' }}>
-                            {display}
-                          </td>
-                        );
-                      }
-
-                      if (col === 'event_name') {
-                        return (
-                          <td key={col} style={{ fontWeight: 600, minWidth: '170px' }}>
-                            {display}
-                          </td>
-                        );
-                      }
-
-                      if (col === 'selection') {
-                        return (
-                          <td key={col} style={{ fontWeight: 700, color: '#38bdf8' }}>
-                            {display}
-                          </td>
-                        );
-                      }
-
-                      if (col === 'target_odds' || col === 'placed_odds' || col === 'betfair_odds' || col === 'pinnacle_odds') {
-                        display = formatEuropeanOdds(val);
-                      }
-
-                      if (col === 'recommended_stake' || col === 'requested_stake' || col === 'stake' || col === 'allocated_stake' || col === 'max_bet') {
-                        if (val != null && !isNaN(Number(val))) {
-                          display = formatEuropeanCurrency(val);
-                        }
-                      }
-
-                      if (col === 'profit' || col === 'player_profit') {
-                        if (val != null && !isNaN(Number(val))) {
-                          const num = Number(val);
-                          cls = num >= 0 ? 'positive' : 'negative';
-                          display = (num >= 0 ? '+' : '') + formatEuropeanCurrency(num);
-                        }
-                      }
-
-                      if (col === 'bet_type') {
-                        return (
-                          <td key={col}>
-                            <span className="pill" style={{ background: 'rgba(99, 102, 241, 0.12)', color: '#a5b4fc', fontSize: '0.75rem' }}>
-                              {display}
-                            </span>
-                          </td>
-                        );
-                      }
-
-                      if (col === 'target_bookmaker') {
-                        return (
-                          <td key={col}>
-                            <span className="pill" style={{ background: 'rgba(245, 158, 11, 0.15)', color: '#fbbf24', fontSize: '0.75rem', fontWeight: 700 }}>
-                              🎯 {display.toUpperCase()}
-                            </span>
-                          </td>
-                        );
-                      }
-
-                      if (col === 'edge' || col === 'actual_edge') {
-                        const num = parseFloat(display);
-                        if (!isNaN(num)) cls = num > 5 ? 'edge-high' : num > 2 ? 'edge-medium' : 'edge-low';
-                        display = display.replace('.', ',');
-                      }
-
-                      if (col === 'is_live') {
-                        return (
-                          <td key={col}>
-                            {display === 'Live'
-                              ? <span className="pill pill-live" style={{ fontSize: '0.65rem' }}>LIVE</span>
-                              : <span className="pill pill-prematch" style={{ fontSize: '0.65rem' }}>PRE-MATCH</span>
-                            }
-                          </td>
-                        );
-                      }
-
-                      return <td key={col} className={cls}>{display}</td>;
-                    })}
+                {pageRows.map((row, i) => (
+                  <tr key={`${row.signal_id ?? ''}-${row.bet_id ?? ''}-${i}`}>
+                    {visibleColumns.map((col) => (
+                      <td key={col} className={NUMERIC_COLS.has(col) ? 'rp-num' : undefined}>
+                        {renderCell(col, row)}
+                      </td>
+                    ))}
                   </tr>
                 ))}
               </tbody>
             </table>
-            {reportData.length > 100 && (
-              <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 'var(--space-4)', fontSize: '0.875rem' }}>
-                Showing first 100 of {reportData.length} rows — export CSV/Excel to see all
-              </div>
-            )}
+          </div>
+
+          <div className="rp-pager">
+            <span>
+              {reportData.length === 0
+                ? 'No rows'
+                : `${(safePage * PAGE_SIZE + 1).toLocaleString('en-US')}–${Math.min((safePage + 1) * PAGE_SIZE, reportData.length).toLocaleString('en-US')} of ${reportData.length.toLocaleString('en-US')}`}
+            </span>
+            <div className="rp-pager-btns">
+              <button className="btn btn-secondary btn-sm" onClick={() => setPage(0)} disabled={safePage === 0}>First</button>
+              <button className="btn btn-secondary btn-sm" onClick={() => setPage(safePage - 1)} disabled={safePage === 0}>Previous</button>
+              <span className="rp-pager-page">Page {safePage + 1} of {totalPages}</span>
+              <button className="btn btn-secondary btn-sm" onClick={() => setPage(safePage + 1)} disabled={safePage >= totalPages - 1}>Next</button>
+              <button className="btn btn-secondary btn-sm" onClick={() => setPage(totalPages - 1)} disabled={safePage >= totalPages - 1}>Last</button>
+            </div>
           </div>
         </div>
       )}

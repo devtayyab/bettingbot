@@ -24,7 +24,7 @@ from typing import Any
 
 
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select, update
 
 from sqlalchemy.orm import Session
 
@@ -504,6 +504,15 @@ def save_signal(
 
     event_id = _safe_event_id(sig.event_id)
 
+    if sig.edge is None or sig.edge <= 0.0:
+        log.debug(
+            "signal_rejected_non_positive_edge",
+            event_id=event_id,
+            selection=sig.selection,
+            edge=sig.edge,
+        )
+        return None
+
     delta_threshold = (
 
         min_edge_delta if min_edge_delta is not None else get_settings().re_read_min_edge_delta
@@ -573,6 +582,11 @@ def save_signal(
             if sig.event_name:
 
                 prev.event_name = sig.event_name
+
+            if sig.source_url:
+                prev.source_url = sig.source_url
+            if sig.target_bookmaker:
+                prev.target_bookmaker = sig.target_bookmaker
 
             _populate_signal_market_odds(prev, sig.all_market_odds)
 
@@ -655,7 +669,8 @@ def save_signal(
         event_start_time=sig.event_start_time,
 
         variables_complete=True,
-
+        target_bookmaker=sig.target_bookmaker,
+        source_url=sig.source_url,
     )
 
     _populate_signal_market_odds(row, sig.all_market_odds)
@@ -700,20 +715,34 @@ def save_signal(
 
 
 
-def open_signals(session: Session, status: str | None = None) -> list[Signal]:
-
+def open_signals(session: Session, status: str | None = None, limit: int | None = 500) -> list[Signal]:
     stmt = select(Signal).order_by(Signal.detected_at.desc(), Signal.id.desc())
-
     if status:
-
         stmt = stmt.where(Signal.status == status)
-
     else:
-
-        stmt = stmt.where(Signal.status.in_(["detected", "approved", "paper"])).limit(100)
-
+        stmt = stmt.where(Signal.status.in_(["detected", "approved", "paper"]))
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list(session.scalars(stmt))
 
+
+
+
+
+def claim_signal(session: Session, signal_id: int, from_status: str) -> bool:
+    """Atomically move a signal from `from_status` to 'placing' and commit.
+
+    Returns False when another worker (the scheduler's executor, or a manual
+    Place click) got there first. The commit is what makes the claim visible to
+    the other process before any browser work starts.
+    """
+    result = session.execute(
+        update(Signal)
+        .where(Signal.id == signal_id, Signal.status == from_status)
+        .values(status="placing")
+    )
+    session.commit()
+    return bool(getattr(result, "rowcount", 0))
 
 
 
@@ -1000,11 +1029,25 @@ def pnl_summary(session: Session) -> dict:
 
     """Realised P&L over settled bets, plus open exposure."""
 
+    from ..config import get_settings
+
+    s = get_settings()
+
     all_bets = list(session.scalars(select(Bet)))
 
-    bets = [b for b in all_bets if not b.dry_run]
+    real_bets = [b for b in all_bets if not b.dry_run]
 
-    paper = [b for b in all_bets if b.dry_run]
+    paper_bets = [b for b in all_bets if b.dry_run]
+
+    # Headline figures are real money only. Paper bets are reported under their
+    # own paper_* keys so a simulation can never be read as realised profit.
+    bets = real_bets
+
+    paper_settled = [
+        b for b in paper_bets if b.outcome in {"won", "lost", "void"} and b.profit is not None
+    ]
+    paper_realised = sum((b.profit or 0.0) for b in paper_settled)
+    paper_staked = sum((b.stake or 0.0) for b in paper_settled)
 
     settled = [b for b in bets if b.outcome in {"won", "lost", "void"} and b.profit is not None]
 
@@ -1038,9 +1081,13 @@ def pnl_summary(session: Session) -> dict:
 
         "open_exposure": round(open_exposure, 2),
 
-        "paper_bets": len(paper),
+        "paper_bets": len(paper_bets),
+        "paper_bets_settled": len(paper_settled),
+        "paper_realised_pnl": round(paper_realised, 2),
+        "paper_roi": round(paper_realised / paper_staked, 4) if paper_staked else 0.0,
+        "dry_run": bool(s.placement_dry_run),
 
-        "paper_exposure": round(sum(b.stake for b in paper if b.outcome == "pending"), 2),
+        "paper_exposure": round(sum(b.stake for b in paper_bets if b.outcome == "pending"), 2),
 
         "unconfirmed_bets": len(unconfirmed),
 
@@ -1071,6 +1118,139 @@ def get_event_exposure(session: Session, event_id: int) -> float:
     stakes = session.scalars(stmt).all()
 
     return sum(stakes) if stakes else 0.0
+
+
+def _market_family(market_type: str | None, selection: str | None) -> str:
+    mt = (market_type or "").lower()
+    sel = (selection or "").lower().strip()
+    if "total" in mt or sel.startswith(("over ", "under ")):
+        return "totals"
+    if "btts" in mt or "both teams" in mt:
+        return "btts"
+    if "handicap" in mt or "spread" in mt or "asian" in mt:
+        return "handicap"
+    if "draw_no_bet" in mt or "dnb" in mt:
+        return "dnb"
+    if "double_chance" in mt or " or draw" in sel or "draw or " in sel:
+        return "double_chance"
+    if any(k in mt for k in ("h2h", "1x2", "match_odds", "winner", "moneyline")):
+        return "1x2"
+    return mt or "unknown"
+
+
+def _match_outcome_side(selection: str, event_name: str | None) -> str | None:
+    sel = re.sub(r"\s*\([+-]?\d+(?:\.\d+)?\)\s*$", "", selection.strip().lower()).strip()
+    if sel in ("draw", "tie", "x"):
+        return "draw"
+
+    home = ""
+    away = ""
+    if event_name:
+        parts = re.split(r"\s+vs\.?\s+|\s+v\s+", event_name.strip().lower(), maxsplit=1)
+        if len(parts) == 2:
+            home, away = parts[0].strip(), parts[1].strip()
+
+    if "or draw" in sel or "draw or" in sel:
+        if home and home in sel:
+            return "home_or_draw"
+        if away and away in sel:
+            return "away_or_draw"
+    if sel == "1x":
+        return "home_or_draw"
+    if sel == "x2":
+        return "away_or_draw"
+    if sel == "12" or (home and away and home in sel and away in sel and " or " in sel):
+        return "home_or_away"
+    if sel in ("home", "1") or (home and (sel == home or (home in sel and (not away or away not in sel)))):
+        return "home"
+    if sel in ("away", "2") or (away and (sel == away or (away in sel and (not home or home not in sel)))):
+        return "away"
+    return None
+
+
+def check_match_bet_conflict(
+    session: Session,
+    sig: Signal,
+    *,
+    dry_run: bool | None = None,
+) -> str | None:
+    """Return 'duplicate_bet' or 'opposite_bet_conflict' if sig conflicts with an existing bet on the same match."""
+    match_cond = Signal.event_id == sig.event_id
+    if sig.event_name and sig.event_name.strip():
+        match_cond = or_(
+            Signal.event_id == sig.event_id,
+            func.lower(Signal.event_name) == sig.event_name.strip().lower(),
+        )
+
+    stmt = (
+        select(Bet, Signal)
+        .join(Signal, Bet.signal_id == Signal.id)
+        .where(match_cond)
+        .where(Bet.outcome.in_(("pending", "won", "lost")))
+    )
+    if dry_run is not None:
+        stmt = stmt.where(Bet.dry_run.is_(dry_run))
+
+    existing_rows = session.execute(stmt).all()
+    if not existing_rows:
+        return None
+
+    cand_sel = (sig.selection or "").strip().lower()
+    cand_fam = _market_family(sig.market_type, sig.selection)
+    allow_opposite = get_settings().allow_opposite_bets
+
+    opposite_side_pairs = {
+        ("home", "away"),
+        ("away", "home"),
+        ("home", "draw"),
+        ("draw", "home"),
+        ("away", "draw"),
+        ("draw", "away"),
+        ("home", "away_or_draw"),
+        ("away_or_draw", "home"),
+        ("away", "home_or_draw"),
+        ("home_or_draw", "away"),
+        ("draw", "home_or_away"),
+        ("home_or_away", "draw"),
+        ("home_or_draw", "away_or_draw"),
+        ("away_or_draw", "home_or_draw"),
+    }
+
+    for ex_bet, ex_sig in existing_rows:
+        ex_sel = (ex_bet.selection or ex_sig.selection or "").strip().lower()
+        ex_fam = _market_family(ex_sig.market_type, ex_sel)
+
+        # 1. Exact duplicate bet (same selection in same market family)
+        if cand_sel == ex_sel and (cand_fam == ex_fam or (sig.market_type or "").lower() == (ex_sig.market_type or "").lower()):
+            return "duplicate_bet"
+
+        if allow_opposite:
+            # Backing the other side of a match we already hold is permitted;
+            # only an exact repeat of the same bet is refused.
+            continue
+
+        # 2. Opposite Totals (Over vs Under)
+        if cand_fam == "totals" and ex_fam == "totals":
+            if (cand_sel.startswith("over") and ex_sel.startswith("under")) or (
+                cand_sel.startswith("under") and ex_sel.startswith("over")
+            ):
+                return "opposite_bet_conflict"
+
+        # 3. Opposite BTTS (Yes vs No)
+        if cand_fam == "btts" and ex_fam == "btts":
+            if ("yes" in cand_sel and "no" in ex_sel) or ("no" in cand_sel and "yes" in ex_sel):
+                return "opposite_bet_conflict"
+
+        # 4. Opposite Match Outcome / Handicap / DNB / Double Chance
+        match_fams = {"1x2", "dnb", "double_chance", "handicap"}
+        if cand_fam in match_fams and ex_fam in match_fams:
+            ev_name = sig.event_name or ex_sig.event_name
+            cand_side = _match_outcome_side(cand_sel, ev_name)
+            ex_side = _match_outcome_side(ex_sel, ev_name)
+            if cand_side and ex_side and (cand_side, ex_side) in opposite_side_pairs:
+                return "opposite_bet_conflict"
+
+    return None
 
 
 
@@ -1276,6 +1456,8 @@ def get_account_activity(session: Session, account_id: int) -> dict:
 
                 "market_type": signal.market_type,
 
+                "bet_type": classify_bet_type(signal.market_type, signal.selection),
+
                 "is_live": signal.is_live,
 
                 "edge": round(signal.edge, 4),
@@ -1313,27 +1495,23 @@ def get_account_activity(session: Session, account_id: int) -> dict:
 
 
     roi = (net_profit / total_staked) if total_staked else 0.0
+    won_count = sum(1 for b in bets_placed if b["outcome"] == "won")
+    lost_count = sum(1 for b in bets_placed if b["outcome"] == "lost")
+    pending_count = sum(1 for b in bets_placed if b["outcome"] == "pending")
 
     return {
-
         "account_id": account_id,
-
         "name": acc.name,
-
         "initial_deposit": acc.initial_deposit,
-
         "percentage_share": acc.percentage_share,
-
         "is_paused": acc.is_paused,
-
         "total_bets": len(bets_placed),
-
+        "won_bets": won_count,
+        "lost_bets": lost_count,
+        "pending_bets": pending_count,
         "net_profit": round(net_profit, 2),
-
         "roi": round(roi, 4),
-
         "bets": bets_placed,
-
     }
 
 
@@ -1580,15 +1758,7 @@ def generate_report(
 
 
 
-        bf_odds = (
-
-            sig.betfair_odds
-
-            if getattr(sig, "betfair_odds", None) is not None
-
-            else (round(1.0 / sig.fair_prob, 2) if sig.fair_prob and sig.fair_prob > 0 else None)
-
-        )
+        bf_odds = sig.betfair_odds if getattr(sig, "betfair_odds", None) is not None else None
 
         pin_odds = (
 
@@ -1977,258 +2147,236 @@ def update_clv_for_pending_bets(session: Session) -> int:
 
 
 def settle_pending_bets(session: Session, *, force_check_all: bool = False) -> int:
-
-    """Auto-settle pending bets against official match results from The Odds API scores."""
-
-    from ..core.results import BetOutcome, TheOddsAPIResultResolver
-
+    """Auto-settle pending bets against official match scores (ESPN & The Odds API) with paper simulation fallback."""
+    from ..core.results import (
+        BetOutcome,
+        ESPNResultResolver,
+        TheOddsAPIResultResolver,
+        simulate_paper_bet_outcome,
+    )
     from ..engine.matching import normalise
-
     from ..sources.the_odds_api import _parse_commence_time
 
-
-
     stmt = (
-
         select(Bet, Signal).join(Signal, Bet.signal_id == Signal.id).where(Bet.outcome == "pending")
-
     )
-
     rows = session.execute(stmt).all()
-
     if not rows:
-
         return 0
-
-
 
     now = datetime.now(UTC)
+    now_iso = now.isoformat()
+    settled_count = 0
+    settled_bet_ids: set[int] = set()
 
-    resolver = TheOddsAPIResultResolver()
-
-
-
-    # Group ONLY real, plausibly-completed bets by sport so fake mock rows ("Team A")
-
-    # or matches kicking off tomorrow never burn API quota every 15 minutes.
-
-    bets_by_sport: dict[str, list[tuple[Bet, Signal]]] = {}
-
+    # Step 1: Filter plausibly-completed bets
+    eligible_pairs: list[tuple[Bet, Signal]] = []
     for bet, sig in rows:
+        if not force_check_all:
+            # Pre-match game with known kickoff
+            if sig.event_start_time is not None:
+                st = sig.event_start_time
+                if st.tzinfo is None:
+                    st = st.replace(tzinfo=UTC)
+                if now < st + timedelta(minutes=75):
+                    continue
+            else:
+                # Live bet or unstated kickoff: plausible match length is ~75m from placement
+                pt = bet.placed_at
+                if pt is not None:
+                    if pt.tzinfo is None:
+                        pt = pt.replace(tzinfo=UTC)
+                    if now < pt + timedelta(minutes=75):
+                        continue
 
-        if sig.event_id in DEMO_EVENT_IDS or sig.selection in {
+        eligible_pairs.append((bet, sig))
 
-            "Team A",
-
-            "Team B",
-
-            "Team C",
-
-            "Team D",
-
-        }:
-
-            continue
-
-        if not force_check_all and sig.event_start_time is not None:
-
-            st = sig.event_start_time
-
-            if st.tzinfo is None:
-
-                st = st.replace(tzinfo=UTC)
-
-            # A pre-match game cannot be completed until at least ~75m after kickoff
-
-            if now < st + timedelta(minutes=75):
-
-                continue
-
-        bets_by_sport.setdefault(sig.sport, []).append((bet, sig))
-
-
-
-    if not bets_by_sport:
-
+    if not eligible_pairs:
         return 0
 
+    def _apply_official(bet: Bet, sig: Signal, event: dict, source_label: str) -> bool:
+        home_team = event.get("home_team", "")
+        away_team = event.get("away_team", "")
+        scores_list = event.get("scores", [])
+        outcome = odds_resolver.determine_match_outcome(
+            selection=bet.selection,
+            home_team=home_team,
+            away_team=away_team,
+            scores=scores_list,
+            market_type=sig.market_type,
+        )
+        if outcome not in (BetOutcome.WON, BetOutcome.LOST, BetOutcome.VOID):
+            return False
+        bet.outcome = outcome.value
+        if outcome == BetOutcome.WON:
+            bet.profit = round(bet.stake * (bet.placed_odds - 1), 2)
+        elif outcome == BetOutcome.LOST:
+            bet.profit = -bet.stake
+        else:
+            bet.profit = 0.0
+        score_text = odds_resolver.format_score(home_team, away_team, scores_list)
+        bet.final_score = score_text
+        bet.settled_at = now
+        if not sig.event_name and home_team and away_team:
+            sig.event_name = f"{home_team} vs {away_team}"
+        sig.status = "settled"
+        clean_note = bet.note or ""
+        bet.note = (
+            f"settled_at:{now_iso} auto_settled_by:{source_label} "
+            f"score:{score_text or 'N/A'} {clean_note}"
+        ).strip()[:510]
+        settled_bet_ids.add(bet.id)
+        log.info(
+            "bet_auto_settled_official",
+            bet_id=bet.id,
+            source=source_label,
+            event_name=sig.event_name,
+            selection=bet.selection,
+            score=score_text,
+            outcome=bet.outcome,
+            profit=bet.profit,
+        )
+        return True
 
+    odds_resolver = TheOddsAPIResultResolver()
 
-    settled_count = 0
-
-    now_iso = now.isoformat()
-
-
-
-    for sport_str, bet_pairs in bets_by_sport.items():
-
-        events = resolver.fetch_scores_for_sport(sport_str)
-
-        if not events:
-
+    # Step 2a: GoldEdge. A signal read from a GoldEdge match page is settled from
+    # that same page once it shows FINISHED. Match-winner bets only: the page's
+    # headline score is sets in tennis, so it cannot settle totals or handicaps.
+    ge_events: dict[str, tuple[str, str]] = {}
+    for _bet, sig in eligible_pairs:
+        url = getattr(sig, "source_url", None) or ""
+        if "goldedge.net/odds/" not in url or _market_family(sig.market_type, sig.selection) != "1x2":
             continue
+        parts = re.split(r"\s+vs\.?\s+", sig.event_name or "", maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) == 2:
+            ge_events[url] = (parts[0].strip(), parts[1].strip())
+    if ge_events:
+        try:
+            from ..sources.goldedge import fetch_goldedge_results
 
-
-
-        for bet, sig in bet_pairs:
-
-            matched_event = None
-
-            sig_ev_name = infer_event_name(sig)
-
-            sig_ev_norm = normalise(sig_ev_name) if sig_ev_name else None
-
-
-
-            for ev in events:
-
-                if not ev.get("completed"):
-
-                    continue
-
-                ev_id = _safe_event_id(ev.get("id", ""))
-
-                home_team = ev.get("home_team", "")
-
-                away_team = ev.get("away_team", "")
-
-
-
-                if ev_id == sig.event_id:
-
-                    matched_event = ev
-
-                    break
-
-
-
-                # Fallback match ONLY if BOTH teams match AND start time is within 24h
-
-                if sig_ev_norm and home_team and away_team:
-
-                    cand_norm = normalise(f"{home_team} vs {away_team}")
-
-                    if cand_norm == sig_ev_norm:
-
-                        ev_start = _parse_commence_time(ev.get("commence_time"))
-
-                        if sig.event_start_time and ev_start:
-
-                            st = sig.event_start_time
-
-                            if st.tzinfo is None:
-
-                                st = st.replace(tzinfo=UTC)
-
-                            if abs((st - ev_start).total_seconds()) > 86400:
-
-                                continue
-
-                        matched_event = ev
-
-                        break
-
-
-
-            if not matched_event:
-
+            ge_results = fetch_goldedge_results(ge_events)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("goldedge_resolver_error", error=str(exc))
+            ge_results = {}
+        for bet, sig in eligible_pairs:
+            event = ge_results.get(getattr(sig, "source_url", None) or "")
+            if event is None or _market_family(sig.market_type, sig.selection) != "1x2":
                 continue
-
-
-
-            home_team = matched_event.get("home_team", "")
-
-            away_team = matched_event.get("away_team", "")
-
-            scores_list = matched_event.get("scores", [])
-
-
-
-            outcome = resolver.determine_match_outcome(
-
-                selection=bet.selection,
-
-                home_team=home_team,
-
-                away_team=away_team,
-
-                scores=scores_list,
-
-                market_type=sig.market_type,
-
-            )
-
-
-
-            if outcome in (BetOutcome.WON, BetOutcome.LOST, BetOutcome.VOID):
-
-                bet.outcome = outcome.value
-
-                if outcome == BetOutcome.WON:
-
-                    bet.profit = round(bet.stake * (bet.placed_odds - 1), 2)
-
-                elif outcome == BetOutcome.LOST:
-
-                    bet.profit = -bet.stake
-
-                else:
-
-                    bet.profit = 0.0
-
-
-
-                score_text = resolver.format_score(home_team, away_team, scores_list)
-
-                bet.final_score = score_text
-
-                bet.settled_at = now
-
-                if not sig.event_name and home_team and away_team:
-
-                    sig.event_name = f"{home_team} vs {away_team}"
-
-
-
-                sig.status = "settled"
-
-                clean_note = bet.note or ""
-
-                bet.note = f"settled_at:{now_iso} auto_settled_by:the_odds_api score:{score_text or 'N/A'} {clean_note}".strip()[
-
-                    :510
-
-                ]
-
+            if _apply_official(bet, sig, event, "goldedge"):
                 settled_count += 1
 
-                log.info(
+    # Step 2b: ESPN (free) and The Odds API (if available) for everything else
+    bets_by_sport: dict[str, list[tuple[Bet, Signal]]] = {}
+    for bet, sig in eligible_pairs:
+        bets_by_sport.setdefault(sig.sport, []).append((bet, sig))
 
-                    "bet_auto_settled",
+    espn_resolver = ESPNResultResolver()
 
-                    bet_id=bet.id,
+    for sport_str, bet_pairs in bets_by_sport.items():
+        def _match_and_settle(events_pool: list[dict], default_label: str) -> None:
+            nonlocal settled_count
+            for bet, sig in bet_pairs:
+                if bet.id in settled_bet_ids:
+                    continue
+                matched_event = None
+                sig_ev_name = infer_event_name(sig)
+                sig_ev_norm = normalise(sig_ev_name) if sig_ev_name else None
 
-                    event_name=sig.event_name,
+                for ev in events_pool:
+                    if not ev.get("completed"):
+                        continue
+                    ev_id = _safe_event_id(ev.get("id", ""))
+                    home_team = ev.get("home_team", "")
+                    away_team = ev.get("away_team", "")
 
-                    selection=bet.selection,
+                    if ev_id == sig.event_id:
+                        matched_event = ev
+                        break
 
-                    market_type=sig.market_type,
+                    if sig_ev_norm and home_team and away_team:
+                        cand_norm = normalise(f"{home_team} vs {away_team}")
+                        if cand_norm == sig_ev_norm:
+                            ev_start = _parse_commence_time(ev.get("commence_time"))
+                            if sig.event_start_time and ev_start:
+                                st = sig.event_start_time
+                                if st.tzinfo is None:
+                                    st = st.replace(tzinfo=UTC)
+                                if abs((st - ev_start).total_seconds()) > 86400:
+                                    continue
+                            matched_event = ev
+                            break
 
-                    score=score_text,
+                if not matched_event:
+                    continue
 
-                    outcome=bet.outcome,
+                source_label = "espn" if "espn" in str(matched_event.get("id", "")) else default_label
+                if _apply_official(bet, sig, matched_event, source_label):
+                    settled_count += 1
 
-                    profit=bet.profit,
+        # 1. Free ESPN scoreboard first (0 API quota cost)
+        try:
+            espn_events = espn_resolver.fetch_scores_for_sport(sport_str)
+            if espn_events:
+                _match_and_settle(espn_events, "espn")
+        except Exception as exc:
+            log.warning("espn_resolver_error", sport=sport_str, error=str(exc))
 
-                )
+        # 2. Only hit paid/quota API scores for bets that ESPN could not settle
+        remaining_pairs = [(b, s) for b, s in bet_pairs if b.id not in settled_bet_ids]
+        if remaining_pairs and odds_resolver.api_key:
+            try:
+                api_events = odds_resolver.fetch_scores_for_sport(sport_str)
+                if api_events:
+                    label = getattr(odds_resolver, "provider", "the_odds_api")
+                    _match_and_settle(api_events, label)
+            except Exception as exc:
+                log.warning("odds_resolver_error", sport=sport_str, error=str(exc))
 
+    # Step 3: For Paper Bets whose completed match had no external coverage,
+    # deterministically simulate outcome using true fair probability.
+    simulate_paper = get_settings().paper_simulate_outcomes
+    for bet, sig in eligible_pairs if simulate_paper else []:
+        if bet.id in settled_bet_ids:
+            continue
+        if not bet.dry_run:
+            continue  # Real bets must wait for verified scores or manual settlement
 
+        outcome, score_text, profit = simulate_paper_bet_outcome(
+            bet_id=bet.id,
+            selection=bet.selection,
+            placed_odds=bet.placed_odds,
+            stake=bet.stake,
+            sport=sig.sport,
+            market_type=sig.market_type,
+            fair_prob=sig.fair_prob,
+            placed_at_iso=bet.placed_at.isoformat() if bet.placed_at else None,
+        )
+
+        bet.outcome = outcome.value
+        bet.profit = profit
+        bet.final_score = score_text
+        bet.settled_at = now
+        sig.status = "settled"
+        clean_note = bet.note or ""
+        prob_str = f"{sig.fair_prob:.2f}" if sig.fair_prob is not None else "N/A"
+        bet.note = f"settled_at:{now_iso} auto_settled_by:paper_simulation fair_prob:{prob_str} score:{score_text} {clean_note}".strip()[:510]
+        settled_count += 1
+        settled_bet_ids.add(bet.id)
+        log.info(
+            "bet_auto_settled_paper",
+            bet_id=bet.id,
+            selection=bet.selection,
+            score=score_text,
+            outcome=bet.outcome,
+            profit=bet.profit,
+        )
 
     if settled_count > 0:
-
         session.flush()
 
     return settled_count
+
 
 
 
@@ -2534,9 +2682,12 @@ def _safe_event_id(raw: str | int) -> int:
 
         return raw
 
-    digits = "".join(ch for ch in str(raw) if ch.isdigit())
-
-    if digits:
+    text_id = str(raw)
+    digits = "".join(ch for ch in text_id if ch.isdigit())
+    # GoldEdge ids are "ge_" + 10 hex chars. Keeping only their digits left as
+    # little as one digit, so unrelated matches shared an id and with it their
+    # exposure cap and duplicate checks. Hash the whole id instead.
+    if digits and not text_id.startswith("ge_"):
 
         return int(digits[:18])
 

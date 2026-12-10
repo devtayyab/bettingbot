@@ -57,7 +57,7 @@ class ValueEngine:
         self.confirmation = confirmation
         self.targets = targets
         self.settings = settings or get_settings()
-        self.wallet = MockWalletManager()
+        self.wallet = MockWalletManager(default_balance=self.settings.bankroll)
         if self.settings.env == "dev":
             self.score_tracker = DummyScoreTracker()
         else:
@@ -413,7 +413,7 @@ class ValueEngine:
             if current_exposure >= s.max_event_exposure:
                 log.info("event_exposure_cap_reached", event_id=target.event_id,
                          current=current_exposure, cap=s.max_event_exposure)
-                return []  # Cap reached, skip all further selections for this event
+                return out  # Cap reached: keep what was found, skip the rest
 
             # Calculate fractional Kelly stake using dynamic bookmaker balance
             dynamic_bankroll = self.wallet.get_balance(tq.source)
@@ -438,6 +438,15 @@ class ValueEngine:
 
             ref_q = reference.quote_for(tq.selection)
             conf_q = confirmation.quote_for(tq.selection) if confirmation else None
+            # Either sharp can be the reference, so label each price by the book
+            # it came from, not by the role it played in this scan.
+            sharp_odds: dict[str, float] = {}
+            for q, default_slot in ((ref_q, "betfair"), (conf_q, "pinnacle")):
+                if q is None:
+                    continue
+                src = (q.source or "").lower()
+                slot = "pinnacle" if "pinnacle" in src else "betfair" if "betfair" in src else default_slot
+                sharp_odds.setdefault(slot, q.decimal_odds)
             out.append(
                 ValueSignal(
                     event_id=target.event_id,
@@ -459,8 +468,8 @@ class ValueEngine:
                     market_quality=round(quality.effective_score, 4),
                     required_edge=round(total_required, 4),
                     event_name=target.event_name or reference.event_name,
-                    betfair_odds=ref_q.decimal_odds if ref_q else None,
-                    pinnacle_odds=conf_q.decimal_odds if conf_q else None,
+                    betfair_odds=sharp_odds.get("betfair"),
+                    pinnacle_odds=sharp_odds.get("pinnacle"),
                 )
             )
             log.info(
