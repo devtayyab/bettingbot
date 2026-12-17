@@ -390,6 +390,7 @@ class TheOddsAPISource:
             return []
 
         # Optimization: filter sport_keys by explicit leagues if configured
+        allowed_leagues: set[str] = set()
         if getattr(self._settings, "odds_api_leagues", None):
             raw_allowed = [
                 item.strip().lower()
@@ -455,7 +456,11 @@ class TheOddsAPISource:
                 events = cached[1]
                 remaining = cached[2]
                 used = cached[3]
-            elif is_propline and _propline_pacing_wait(api_key, cache_key, len(sport_keys) * max(1, len(self._settings.active_sports.split(",")))):
+            elif is_propline and _propline_pacing_wait(
+                api_key,
+                cache_key,
+                len(allowed_leagues) if allowed_leagues else len(sport_keys),
+            ):
                 # Quota pacing deferred a fresh network hit: reuse latest cached events if
                 # not stale (< 4.5 min prematch) rather than burning daily budget in 1h.
                 if cached and not live and (time.time() - cached[0]) < 270.0:

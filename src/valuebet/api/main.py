@@ -619,7 +619,8 @@ async def get_odds_api_status() -> dict:
         dq = _odds_mod._DAILY_QUOTA_STATE
         now_ts = datetime.now(UTC).timestamp()
         if dq and dq[0] == key:
-            rem_int, used_int = dq[1], max(0, dq[2] - dq[1])
+            rem_int, daily_limit = dq[1], dq[2]
+            used_int = max(0, daily_limit - rem_int)
             return {
                 "configured": True,
                 "valid": rem_int > 0,
@@ -627,7 +628,7 @@ async def get_odds_api_status() -> dict:
                 "provider": "propline",
                 "masked_key": masked,
                 "message": (
-                    "PropLine API is Active & LIVE (1,000/day tier)"
+                    f"PropLine API is Active & LIVE ({daily_limit:,}/day tier)"
                     if rem_int > 0
                     else "Daily Quota Exhausted (resets at midnight UTC)"
                 ),
@@ -653,6 +654,8 @@ async def get_odds_api_status() -> dict:
             resp = await client.get(check_url)
             rem = resp.headers.get("x-daily-remaining") or resp.headers.get("x-requests-remaining")
             used = resp.headers.get("x-daily-used") or resp.headers.get("x-requests-used")
+            limit_hdr = resp.headers.get("x-daily-limit")
+            daily_limit = int(limit_hdr) if limit_hdr and limit_hdr.isdigit() else None
             rem_int = int(rem) if rem and rem.isdigit() else None
             used_int = int(used) if used and used.isdigit() else used
 
@@ -669,11 +672,14 @@ async def get_odds_api_status() -> dict:
                         "requests_used": used_int,
                     }
                 else:
-                    label = (
-                        "PropLine API is Active & LIVE (1,000/day tier)"
-                        if is_propline
-                        else "API Key is Active & LIVE"
-                    )
+                    if is_propline:
+                        label = (
+                            f"PropLine API is Active & LIVE ({daily_limit:,}/day tier)"
+                            if daily_limit
+                            else "PropLine API is Active & LIVE"
+                        )
+                    else:
+                        label = "API Key is Active & LIVE"
                     payload = {
                         "configured": True,
                         "valid": True,
